@@ -1,0 +1,10 @@
+(version 1)
+
+; Preserve normal filesystem/process behavior, but deny every network operation
+; unless it stays on loopback. The local bridge and Tor SOCKS listener are the
+; only network peers the harness needs.
+(allow default)
+(deny network*)
+(allow network-outbound (remote ip "localhost:*"))
+(allow network-bind (local ip "localhost:*"))
+(allow network-inbound (local ip "localhost:*"))

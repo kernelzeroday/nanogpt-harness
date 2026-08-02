@@ -1,0 +1,205 @@
+#!/bin/sh
+set -eu
+
+SCRIPT_PATH=$0
+while [ -L "$SCRIPT_PATH" ]; do
+    link_dir=$(CDPATH= cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd)
+    link_target=$(readlink "$SCRIPT_PATH")
+    case "$link_target" in
+        /*) SCRIPT_PATH=$link_target ;;
+        *) SCRIPT_PATH=$link_dir/$link_target ;;
+    esac
+done
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd)
+MODEL="TEE/kimi-k3"
+BASE_URL="${NANOGPT_BASE_URL:-https://nano-gpt.com/api/v1}"
+STATE_DIR="${KIMI_K3_STATE_DIR:-$SCRIPT_DIR/.state}"
+SANDBOX_PROFILE="$SCRIPT_DIR/config/tor-only.sb"
+
+# Apply telemetry opt-outs before invoking even informational Claude commands.
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+export CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1
+export CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=1
+export CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1
+export CLAUDE_CODE_PACKAGE_MANAGER_AUTO_UPDATE=0
+export ENABLE_CLAUDEAI_MCP_SERVERS=false
+export DISABLE_TELEMETRY=1
+export DO_NOT_TRACK=1
+export DISABLE_ERROR_REPORTING=1
+export DISABLE_FEEDBACK_COMMAND=1
+export DISABLE_AUTOUPDATER=1
+export DISABLE_UPDATES=1
+export OTEL_METRICS_EXPORTER=none
+export OTEL_LOGS_EXPORTER=none
+export OTEL_TRACES_EXPORTER=none
+unset CLAUDE_CODE_ENABLE_TELEMETRY
+unset CLAUDE_CODE_ENHANCED_TELEMETRY_BETA ENABLE_ENHANCED_TELEMETRY_BETA
+unset ENABLE_BETA_TRACING_DETAILED BETA_TRACING_ENDPOINT
+unset CLAUDE_CODE_ENABLE_FEEDBACK_SURVEY_FOR_OTEL
+unset CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST
+unset CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_FOUNDRY CLAUDE_CODE_USE_VERTEX
+unset ANTHROPIC_AWS ANTHROPIC_MANTLE
+unset OTEL_EXPORTER_OTLP_ENDPOINT OTEL_EXPORTER_OTLP_HEADERS
+unset OTEL_EXPORTER_OTLP_METRICS_ENDPOINT OTEL_EXPORTER_OTLP_METRICS_HEADERS
+unset OTEL_EXPORTER_OTLP_LOGS_ENDPOINT OTEL_EXPORTER_OTLP_LOGS_HEADERS
+unset OTEL_EXPORTER_OTLP_TRACES_ENDPOINT OTEL_EXPORTER_OTLP_TRACES_HEADERS
+
+usage() {
+    cat <<'EOF'
+Usage:
+  kimik3 [claude options] [prompt]
+  kimik3 --harness-doctor
+  kimik3 --harness-smoke-test
+
+Environment:
+  NANOGPT_API_KEY             Required NanoGPT API key (never written to disk)
+  NANOGPT_BASE_URL            Default: https://nano-gpt.com/api/v1
+  KIMI_K3_TOR_PROXY           Loopback socks5h URL, or auto (default: auto)
+  KIMI_K3_REASONING_EFFORT    none|minimal|low|medium|high|xhigh (default: high)
+  KIMI_K3_STATE_DIR           Isolated Claude state (default: .state in this repo)
+
+Network policy:
+  External communication is denied unless it goes through a Tor listener that
+  check.torproject.org verifies at startup. DNS for NanoGPT resolves inside Tor.
+EOF
+}
+
+case "${1:-}" in
+    -h|--harness-help) usage; exit 0 ;;
+esac
+
+command -v python3 >/dev/null 2>&1 || { echo "error: python3 is required" >&2; exit 1; }
+command -v sandbox-exec >/dev/null 2>&1 || {
+    echo "error: macOS sandbox-exec is required for fail-closed Tor-only mode" >&2
+    exit 1
+}
+[ -f "$SANDBOX_PROFILE" ] || { echo "error: missing Tor sandbox profile" >&2; exit 1; }
+
+tor_selection=$(PYTHONDONTWRITEBYTECODE=1 sandbox-exec -f "$SANDBOX_PROFILE" \
+    python3 "$SCRIPT_DIR/src/tor_guard.py" \
+    --proxy "${KIMI_K3_TOR_PROXY:-auto}") || exit $?
+tor_proxy=$tor_selection
+echo "network: Tor verified ($tor_proxy); clearnet fallback disabled"
+export KIMI_K3_TOR_PROXY=$tor_proxy
+export ALL_PROXY=$tor_proxy all_proxy=$tor_proxy
+export HTTP_PROXY=$tor_proxy http_proxy=$tor_proxy
+export HTTPS_PROXY=$tor_proxy https_proxy=$tor_proxy
+export NO_PROXY="127.0.0.1,localhost,::1"
+export no_proxy=$NO_PROXY
+
+case "${1:-}" in
+    --harness-doctor)
+        command -v claude >/dev/null 2>&1 || { echo "error: Claude Code is required" >&2; exit 1; }
+        echo "claude: $(sandbox-exec -f "$SANDBOX_PROFILE" env -u NANOGPT_API_KEY claude --version 2>/dev/null)"
+        if [ -n "${NANOGPT_API_KEY:-}" ]; then
+            sandbox-exec -f "$SANDBOX_PROFILE" python3 "$SCRIPT_DIR/src/check_nanogpt.py" \
+                --base-url "$BASE_URL" --model "$MODEL" --tor-proxy "$tor_proxy" --attest
+        else
+            echo "api key: not set (catalog-only check; attestation skipped)"
+            sandbox-exec -f "$SANDBOX_PROFILE" python3 "$SCRIPT_DIR/src/check_nanogpt.py" \
+                --base-url "$BASE_URL" --model "$MODEL" --tor-proxy "$tor_proxy"
+        fi
+        exit $?
+        ;;
+    --harness-smoke-test)
+        if [ -z "${NANOGPT_API_KEY:-}" ]; then
+            echo "error: NANOGPT_API_KEY is required" >&2
+            exit 2
+        fi
+        echo "warning: this sends one small billable request to $MODEL over Tor" >&2
+        sandbox-exec -f "$SANDBOX_PROFILE" python3 "$SCRIPT_DIR/src/check_nanogpt.py" \
+            --base-url "$BASE_URL" --model "$MODEL" --tor-proxy "$tor_proxy" --attest --smoke
+        exit $?
+        ;;
+esac
+
+command -v claude >/dev/null 2>&1 || { echo "error: Claude Code is required" >&2; exit 1; }
+if [ -z "${NANOGPT_API_KEY:-}" ]; then
+    echo "error: NANOGPT_API_KEY is required; see README.md" >&2
+    exit 2
+fi
+
+mkdir -p "$STATE_DIR/claude"
+runtime_dir=$(mktemp -d "${TMPDIR:-/tmp}/kimik3.XXXXXX")
+port_file="$runtime_dir/port"
+bridge_log="$runtime_dir/bridge.log"
+bridge_pid=""
+
+cleanup() {
+    status=$?
+    trap - EXIT HUP INT TERM
+    if [ -n "$bridge_pid" ]; then
+        kill "$bridge_pid" 2>/dev/null || true
+        wait "$bridge_pid" 2>/dev/null || true
+    fi
+    case "$runtime_dir" in
+        */kimik3.*) find "$runtime_dir" -depth -delete ;;
+    esac
+    exit "$status"
+}
+trap cleanup EXIT HUP INT TERM
+
+api_key=$NANOGPT_API_KEY
+unset NANOGPT_API_KEY
+printf '%s\n' "$api_key" | PYTHONDONTWRITEBYTECODE=1 sandbox-exec -f "$SANDBOX_PROFILE" \
+    python3 "$SCRIPT_DIR/src/anthropic_chat_bridge.py" \
+    --api-key-stdin \
+    --base-url "$BASE_URL" \
+    --tor-proxy "$tor_proxy" \
+    --model "$MODEL" \
+    --reasoning-effort "${KIMI_K3_REASONING_EFFORT:-high}" \
+    --port-file "$port_file" \
+    --request-id-file "$STATE_DIR/last-request-id" \
+    2>"$bridge_log" &
+bridge_pid=$!
+unset api_key
+
+attempt=0
+while [ ! -s "$port_file" ]; do
+    if ! kill -0 "$bridge_pid" 2>/dev/null; then
+        echo "error: local Kimi K3 bridge failed to start" >&2
+        sed -n '1,120p' "$bridge_log" >&2
+        exit 1
+    fi
+    attempt=$((attempt + 1))
+    if [ "$attempt" -ge 200 ]; then
+        echo "error: timed out waiting for local Kimi K3 bridge" >&2
+        exit 1
+    fi
+    sleep 0.05
+done
+bridge_port=$(sed -n '1p' "$port_file")
+case "$bridge_port" in
+    *[!0-9]*|'') echo "error: bridge returned an invalid port" >&2; exit 1 ;;
+esac
+
+# The real NanoGPT key exists only in the bridge process. Claude and all tools
+# it launches see only this harmless loopback token.
+# Current Claude Code appends /v1/messages to ANTHROPIC_BASE_URL itself.
+export ANTHROPIC_BASE_URL="http://127.0.0.1:$bridge_port"
+export ANTHROPIC_AUTH_TOKEN="local-kimi-k3-bridge"
+export ANTHROPIC_API_KEY="local-kimi-k3-bridge"
+export ANTHROPIC_MODEL="$MODEL"
+export ANTHROPIC_DEFAULT_SONNET_MODEL="$MODEL"
+export ANTHROPIC_DEFAULT_OPUS_MODEL="$MODEL"
+export ANTHROPIC_DEFAULT_HAIKU_MODEL="$MODEL"
+export CLAUDE_CODE_SUBAGENT_MODEL="$MODEL"
+export ANTHROPIC_CUSTOM_MODEL_OPTION="$MODEL"
+export ANTHROPIC_CUSTOM_MODEL_OPTION_NAME="Kimi K3 TEE (NanoGPT)"
+export ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION="TEE/kimi-k3 via local streaming protocol bridge"
+export API_TIMEOUT_MS=800000
+export CLAUDE_STREAM_IDLE_TIMEOUT_MS=800000
+export CLAUDE_CONFIG_DIR="$STATE_DIR/claude"
+
+# Streaming through the bridge is supported; disable fallback to avoid a failed
+# mid-stream request causing duplicate model or tool execution.
+export CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK=1
+
+claude_exit=0
+sandbox-exec -f "$SANDBOX_PROFILE" claude --no-chrome \
+    --settings "$SCRIPT_DIR/config/claude-settings.json" --model "$MODEL" "$@" || claude_exit=$?
+if [ "$claude_exit" -ne 0 ]; then
+    echo "bridge diagnostics:" >&2
+    sed -n '1,120p' "$bridge_log" >&2
+fi
+exit "$claude_exit"
