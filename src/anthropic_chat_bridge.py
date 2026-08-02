@@ -226,7 +226,16 @@ def anthropic_to_chat(body: Json, model: str, reasoning_effort: str) -> Json:
 
     tools: list[Json] = []
     for tool in body.get("tools", []):
-        if not isinstance(tool, dict) or not tool.get("name"):
+        if not isinstance(tool, dict):
+            continue
+        tool_type = tool.get("type")
+        if isinstance(tool_type, str) and tool_type.startswith("web_search_"):
+            raise BridgeError(
+                "Anthropic server-side WebSearch is unavailable through the "
+                f"NanoGPT bridge (tool type {tool_type!r}); use a client-side "
+                "Tor-routed search tool instead"
+            )
+        if not tool.get("name"):
             continue
         function: Json = {
             "name": str(tool["name"]),

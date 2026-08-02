@@ -8,7 +8,12 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from anthropic_chat_bridge import StreamTranslator, anthropic_to_chat, chat_to_anthropic
+from anthropic_chat_bridge import (
+    BridgeError,
+    StreamTranslator,
+    anthropic_to_chat,
+    chat_to_anthropic,
+)
 
 
 class RequestConversionTests(unittest.TestCase):
@@ -96,6 +101,32 @@ class RequestConversionTests(unittest.TestCase):
         )
         content = converted["messages"][0]["content"]
         self.assertEqual(content[1]["image_url"]["url"], "data:image/png;base64,AAAA")
+
+    def test_server_side_web_search_is_rejected_explicitly(self) -> None:
+        with self.assertRaisesRegex(
+            BridgeError,
+            "Anthropic server-side WebSearch is unavailable.*client-side "
+            "Tor-routed search tool",
+        ):
+            anthropic_to_chat(
+                {
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": "Perform a web search for the query: example",
+                        }
+                    ],
+                    "tools": [
+                        {
+                            "type": "web_search_20250305",
+                            "max_uses": 8,
+                        }
+                    ],
+                    "tool_choice": {"type": "tool", "name": "web_search"},
+                },
+                "TEE/kimi-k3",
+                "high",
+            )
 
     def test_system_role_messages_are_merged_at_front(self) -> None:
         converted = anthropic_to_chat(
